@@ -68,3 +68,10 @@
 ```sh
 python -m unittest discover -s tests -v
 ```
+
+## 发布
+
+发新版时，先提高 `custom_components/towngas/manifest.json` 中的 `version`（例如
+`3.2.1` → `3.2.2`），再推送到 `main`。GitHub Actions 会运行测试，通过后为该
+提交创建 `v<version>` 标签和正式 GitHub Release，供 HACS 检测更新。已发布的版本
+不会重复发布，版本未变化的普通提交不需要手动打标签。也可在 Actions 中手动重跑发布流程。

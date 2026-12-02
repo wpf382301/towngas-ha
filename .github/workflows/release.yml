@@ -2,21 +2,74 @@ name: Publish release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: towngas-release-main
+  cancel-in-progress: false
 
 jobs:
-  release:
+  validate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
-      - name: Create GitHub release
+      - name: Check out the pushed commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check for an unpublished manifest version
+        id: plan
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_plan.py
+      - name: Run the integration tests in Home Assistant
+        if: steps.plan.outputs.tag != ''
         run: >-
-          gh release create "$GITHUB_REF_NAME"
-          --repo "$GITHUB_REPOSITORY"
-          --verify-tag
-          --generate-notes
+          docker run --rm --network none
+          --env PYTHONDONTWRITEBYTECODE=1
+          --volume "$GITHUB_WORKSPACE:/workspace:ro"
+          --workdir /workspace --entrypoint python
+          ghcr.io/home-assistant/home-assistant@sha256:493a07e8f6530fc640223f4a0a5248f20a61ca2f718bb1d31efbf08a2c5ea28f
+          -m unittest discover -s tests -v
+
+  publish:
+    needs: validate
+    if: needs.validate.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the tested commit as a stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "A newer push is on main; its workflow will handle publication."
+            exit 0
+          fi
+
+          # Never publish an existing tag that resolves to a different commit.
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')
+          options=(--target "$GITHUB_SHA")
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<< "$refs"; then
+            tagged_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+            if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+              echo "Tag $RELEASE_TAG already points to a different commit." >&2
+              exit 1
+            fi
+            options=(--verify-tag)
+          fi
+
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            "${options[@]}" --title "$RELEASE_TAG" --generate-notes --latest
