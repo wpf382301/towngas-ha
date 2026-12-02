@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from typing import Any
@@ -30,6 +33,34 @@ def _number(value: Decimal, quantum: Decimal = USAGE_QUANTUM) -> float:
 
 def _money(value: Decimal) -> float:
     return float(value.quantize(MONEY_QUANTUM, rounding=ROUND_HALF_UP))
+
+
+@dataclass(frozen=True)
+class MeterReading:
+    """A cumulative meter value dated by the supplier, not the polling time."""
+
+    recorded_on: date
+    value: float
+
+    @property
+    def month(self) -> str:
+        return self.recorded_on.isoformat()[:7]
+
+    @classmethod
+    def from_attributes(cls, attributes: Mapping[str, Any]) -> MeterReading | None:
+        try:
+            recorded_on = date.fromisoformat(str(attributes.get("meter_reading_date")))
+            value = _decimal(attributes.get("meter_reading"), "meter_reading")
+            if value.is_finite() and value >= 0:
+                return cls(recorded_on, _number(value))
+        except (ValueError, TypeError, InvalidOperation):
+            pass
+        return None
+
+
+def previous_month(month: str) -> str:
+    """Return the previous calendar month, including across New Year."""
+    return (date.fromisoformat(f"{month}-01") - timedelta(days=1)).isoformat()[:7]
 
 
 def parse_detail(payload: dict[str, Any], account_id: str) -> dict[str, Any]:
@@ -212,12 +243,15 @@ def build_snapshot(
     tiers: list[dict[str, Any]],
     annual_usage: float,
     current_month: str,
+    *,
+    month_baseline: MeterReading | None = None,
 ) -> dict[str, Any]:
     """Build entity-ready values from current and persisted sanitized data."""
     sorted_bills = sorted(bills, key=lambda item: item["month"], reverse=True)
     latest = sorted_bills[0] if sorted_bills else None
     month_usage: float | None = None
     meter_reset_detected = False
+    unbilled_usage: Decimal | None = None
     if latest is not None:
         meter_reading = Decimal(str(detail["meter_reading"]))
         latest_end_reading = Decimal(str(latest["end_reading"]))
@@ -225,15 +259,6 @@ def build_snapshot(
         if unbilled_usage < 0:
             meter_reset_detected = True
             unbilled_usage = Decimal("0")
-        # When a bill for the current month already exists, the meter
-        # difference from that bill is only the unbilled remainder. The
-        # complete month usage must include the billed amount as well.
-        if latest["month"] == current_month:
-            raw_usage = Decimal(str(latest["usage"])) + unbilled_usage
-        else:
-            raw_usage = unbilled_usage
-        month_usage = _number(raw_usage)
-
         # price.use can reset after billing, so it is not a reliable annual
         # total. Count this year's bills and the unbilled meter difference
         # once; the current month's billed amount is already in the history.
@@ -246,6 +271,16 @@ def build_snapshot(
             Decimal("0"),
         )
         annual_usage = _number(billed_this_year + unbilled_usage)
+
+    reading = MeterReading.from_attributes(detail)
+    if month_baseline is not None and month_baseline.month != previous_month(current_month):
+        month_baseline = None
+    if reading is not None and reading.month == current_month and month_baseline is not None:
+        usage = Decimal(str(reading.value)) - Decimal(str(month_baseline.value))
+        if usage < 0:
+            meter_reset_detected = True
+        else:
+            month_usage = _number(usage)
 
     active_tier = current_tier(annual_usage, tiers)
     estimated_cost = estimate_current_month_charge(
@@ -297,6 +332,13 @@ def build_snapshot(
         "current_month": current_month,
         "current_month_usage": month_usage,
         "current_month_estimated_cost": estimated_cost,
+        "current_month_baseline_reading": (
+            month_baseline.value if month_baseline is not None else None
+        ),
+        "current_month_baseline_date": (
+            month_baseline.recorded_on.isoformat() if month_baseline is not None else None
+        ),
+        "unbilled_usage": _number(unbilled_usage) if unbilled_usage is not None else None,
         "meter_reset_detected": meter_reset_detected,
         "annual_usage": annual_usage,
         "current_tier": active_tier["tier"],

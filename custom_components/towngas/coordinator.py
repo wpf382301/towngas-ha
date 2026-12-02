@@ -27,7 +27,16 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
 )
-from .models import TowngasDataError, build_snapshot, parse_bills, parse_detail, parse_price
+from .meter_history import async_recover_baseline
+from .models import (
+    MeterReading,
+    TowngasDataError,
+    build_snapshot,
+    parse_bills,
+    parse_detail,
+    parse_price,
+    previous_month,
+)
 from .storage import TowngasStorage
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +63,7 @@ class TowngasCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._hass = hass
         self._entry = entry
         self._storage = storage
+        self._history_checked_for: str | None = None
         self.last_error: str | None = None
         self.last_updated: datetime | None = None
         self._api = TowngasApiClient(
@@ -113,13 +123,35 @@ class TowngasCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             bills = parse_bills(raw_bills, detail["customer_number"])
             price_payload = await self._api.async_get_price()
             tiers, annual_usage = parse_price(price_payload)
-            stored_bills = await self._storage.async_merge(bills)
+            today = dt_util.now().date()
+            month = today.strftime("%Y-%m")
+            prior = previous_month(month)
+            readings = []
+            if (
+                self._storage.meter_reading(prior) is None
+                and self._history_checked_for != month
+            ):
+                recovered = await async_recover_baseline(
+                    self._hass, self._entry.entry_id, month
+                )
+                if recovered is not None:
+                    readings.append(recovered)
+                self._history_checked_for = month
+            reading = MeterReading.from_attributes(detail)
+            if reading is not None and reading.recorded_on <= today:
+                readings.append(reading)
+            stored_bills = await self._storage.async_merge(bills, readings=readings)
             snapshot = build_snapshot(
                 detail,
                 stored_bills,
                 tiers,
                 annual_usage,
-                dt_util.now().strftime("%Y-%m"),
+                month,
+                month_baseline=(
+                    self._storage.meter_reading(prior)
+                    if reading is not None and reading.recorded_on <= today
+                    else None
+                ),
             )
         except TowngasAuthenticationError as err:
             self.last_error = str(err)

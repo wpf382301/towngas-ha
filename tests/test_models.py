@@ -1,9 +1,11 @@
 """Tests for Towngas payload sanitizing and tariff calculation."""
 from __future__ import annotations
 
+from datetime import date
 import unittest
 
 from custom_components.towngas.models import (
+    MeterReading,
     TowngasDataError,
     build_snapshot,
     estimate_current_month_charge,
@@ -92,17 +94,19 @@ class TowngasModelTests(unittest.TestCase):
         tiers, annual_usage = parse_price(PRICE_PAYLOAD)
 
         snapshot = build_snapshot(
-            detail, bills, tiers, annual_usage, "2026-09"
+            detail, bills, tiers, annual_usage, "2026-09",
+            month_baseline=MeterReading(date(2026, 8, 31), 108),
         )
 
-        self.assertEqual(snapshot["current_month_usage"], 6.0)
-        self.assertEqual(snapshot["current_month_estimated_cost"], 17.82)
+        self.assertEqual(snapshot["current_month_usage"], 2.0)
+        self.assertEqual(snapshot["current_month_estimated_cost"], 5.94)
+        self.assertEqual(snapshot["unbilled_usage"], 6.0)
         self.assertEqual(snapshot["current_tier"], 1)
         self.assertEqual(snapshot["monthlist"][0]["month"], "2026-08")
         self.assertEqual(snapshot["yearlist"][0]["yearEleNum"], 41.0)
         self.assertNotIn("estimated", snapshot["monthlist"][0])
 
-    def test_current_month_bill_usage_includes_billed_and_unbilled_gas(self) -> None:
+    def test_current_month_bill_keeps_its_own_usage(self) -> None:
         detail = parse_detail(
             {
                 **DETAIL_PAYLOAD,
@@ -128,10 +132,54 @@ class TowngasModelTests(unittest.TestCase):
         )
         tiers, annual_usage = parse_price({**PRICE_PAYLOAD, "use": "12"})
 
-        snapshot = build_snapshot(detail, bills, tiers, annual_usage, "2026-09")
+        snapshot = build_snapshot(
+            detail, bills, tiers, annual_usage, "2026-09",
+            month_baseline=MeterReading(date(2026, 8, 31), 107),
+        )
 
-        self.assertEqual(snapshot["current_month_usage"], 12.0)
-        self.assertEqual(snapshot["current_month_estimated_cost"], 35.64)
+        self.assertEqual(snapshot["current_month_usage"], 10.0)
+        self.assertEqual(snapshot["current_month_estimated_cost"], 29.70)
+        self.assertEqual(snapshot["monthly_history"][0]["usage"], 12.0)
+        self.assertEqual(snapshot["monthly_history"][0]["charge"], 35.64)
+
+    def test_month_rollover_does_not_carry_the_billing_remainder(self) -> None:
+        tiers, _ = parse_price(PRICE_PAYLOAD)
+        for month, prior_day, read_day, end, baseline, current in (
+            ("2026-11", date(2026, 10, 31), "2026-11-01", 124, 128, 128),
+            ("2026-12", date(2026, 11, 30), "2026-12-02", 143, 146, 147),
+        ):
+            with self.subTest(month=month):
+                bills = [{
+                    "month": prior_day.isoformat()[:7], "end_reading": end,
+                    "usage": 19, "charge": 56.43,
+                }]
+                snapshot = build_snapshot(
+                    {"meter_reading": current, "meter_reading_date": read_day},
+                    bills, tiers, 0, month,
+                    month_baseline=MeterReading(prior_day, baseline),
+                )
+                self.assertEqual(snapshot["unbilled_usage"], 4.0)
+                self.assertEqual(snapshot["annual_usage"], 23.0)
+                self.assertEqual(snapshot["current_month_usage"], current - baseline)
+                self.assertEqual(snapshot["current_month_estimated_cost"], round((current - baseline) * 2.97, 2))
+                self.assertEqual(snapshot["current_month_baseline_date"], prior_day.isoformat())
+
+    def test_missing_baseline_or_stale_supplier_date_has_no_monthly_estimate(self) -> None:
+        tiers, _ = parse_price(PRICE_PAYLOAD)
+        current = {"meter_reading": 147, "meter_reading_date": "2026-12-02"}
+        stale = {"meter_reading": 146, "meter_reading_date": "2026-11-30"}
+        for detail, baseline in (
+            (current, None),
+            (current, MeterReading(date(2026, 10, 31), 128)),
+            (stale, MeterReading(date(2026, 11, 30), 146)),
+            ({**current, "meter_reading_date": "invalid"}, MeterReading(date(2026, 11, 30), 146)),
+        ):
+            with self.subTest(detail=detail, baseline=baseline):
+                snapshot = build_snapshot(
+                    detail, [], tiers, 146, "2026-12", month_baseline=baseline,
+                )
+                self.assertIsNone(snapshot["current_month_usage"])
+                self.assertIsNone(snapshot["current_month_estimated_cost"])
 
     def test_estimate_crosses_tier_boundary(self) -> None:
         tiers, _ = parse_price(PRICE_PAYLOAD)
@@ -158,12 +206,14 @@ class TowngasModelTests(unittest.TestCase):
         )
 
         for meter, annual, monthly, estimate in (
-            (117, 116, 12, 35.64),
-            (118, 117, 13, 38.61),
+            (117, 116, 10, 29.70),
+            (118, 117, 11, 32.67),
         ):
             with self.subTest(meter=meter):
                 snapshot = build_snapshot(
-                    {"meter_reading": meter}, bills, tiers, reported_usage, "2026-09"
+                    {"meter_reading": meter, "meter_reading_date": "2026-09-28"},
+                    bills, tiers, reported_usage, "2026-09",
+                    month_baseline=MeterReading(date(2026, 8, 31), 107),
                 )
                 self.assertEqual(snapshot["annual_usage"], annual)
                 self.assertEqual(snapshot["计费标准"]["年阶梯累计用气量"], annual)
@@ -176,24 +226,27 @@ class TowngasModelTests(unittest.TestCase):
     def test_new_year_does_not_include_previous_year_billed_usage(self) -> None:
         tiers, _ = parse_price(PRICE_PAYLOAD)
         snapshot = build_snapshot(
-            {"meter_reading": 503},
+            {"meter_reading": 503, "meter_reading_date": "2027-01-02"},
             [{"month": "2026-12", "usage": 50, "charge": 148.5, "end_reading": 500}],
             tiers,
             500,
             "2027-01",
+            month_baseline=MeterReading(date(2026, 12, 31), 502),
         )
         self.assertEqual(snapshot["annual_usage"], 3)
-        self.assertEqual(snapshot["current_month_usage"], 3)
-        self.assertEqual(snapshot["current_month_estimated_cost"], 8.91)
+        self.assertEqual(snapshot["unbilled_usage"], 3)
+        self.assertEqual(snapshot["current_month_usage"], 1)
+        self.assertEqual(snapshot["current_month_estimated_cost"], 2.97)
 
     def test_corrected_annual_usage_drives_tier_and_month_estimate(self) -> None:
         tiers, _ = parse_price(PRICE_PAYLOAD)
         snapshot = build_snapshot(
-            {"meter_reading": 249},
+            {"meter_reading": 249, "meter_reading_date": "2026-09-10"},
             [{"month": "2026-08", "usage": 239, "charge": 709.83, "end_reading": 239}],
             tiers,
             2,
             "2026-09",
+            month_baseline=MeterReading(date(2026, 8, 31), 239),
         )
         self.assertEqual(snapshot["annual_usage"], 249)
         self.assertEqual(snapshot["current_tier"], 2)
@@ -202,15 +255,17 @@ class TowngasModelTests(unittest.TestCase):
     def test_meter_reset_does_not_subtract_already_billed_usage(self) -> None:
         tiers, _ = parse_price(PRICE_PAYLOAD)
         snapshot = build_snapshot(
-            {"meter_reading": 3},
+            {"meter_reading": 3, "meter_reading_date": "2026-09-27"},
             [{"month": "2026-09", "usage": 12, "charge": 35.64, "end_reading": 117}],
             tiers,
             2,
             "2026-09",
+            month_baseline=MeterReading(date(2026, 8, 31), 105),
         )
         self.assertTrue(snapshot["meter_reset_detected"])
         self.assertEqual(snapshot["annual_usage"], 12)
-        self.assertEqual(snapshot["current_month_usage"], 12)
+        self.assertIsNone(snapshot["current_month_usage"])
+        self.assertIsNone(snapshot["current_month_estimated_cost"])
 
     def test_estimate_rejects_missing_or_negative_usage(self) -> None:
         tiers, _ = parse_price(PRICE_PAYLOAD)

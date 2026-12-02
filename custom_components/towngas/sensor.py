@@ -118,6 +118,9 @@ class TowngasSensor(CoordinatorEntity[TowngasCoordinator], SensorEntity):
             "current_month",
             "current_month_usage",
             "current_month_estimated_cost",
+            "current_month_baseline_reading",
+            "current_month_baseline_date",
+            "unbilled_usage",
             "annual_usage",
             "current_tier",
             "current_unit_price",
@@ -131,6 +134,10 @@ class TowngasSensor(CoordinatorEntity[TowngasCoordinator], SensorEntity):
             "meter_reset_detected",
         )
         attributes = {key: data[key] for key in keys if key in data}
+        # A null usage is not zero; do not make dashboard cards plot it as such.
+        for key in ("current_month_usage", "current_month_estimated_cost"):
+            if attributes.get(key) is None:
+                attributes.pop(key, None)
         history = data.get("monthly_history", [])
         attributes["monthly_history"] = history[:HISTORY_ATTRIBUTE_LIMIT]
         if self.coordinator.last_error:
